@@ -1,0 +1,74 @@
+ 12.10	254083	254083	U	0	unclassified
+ 87.90	1845917	0	R	1	root
+ 86.87	1824361	0	D	2	  Bacteria
+ 41.33	867938	0	P	3	    Pseudomonadota
+ 31.41	659676	0	C	4	      Gammaproteobacteria
+ 19.04	399875	0	O	5	        Enterobacterales
+ 19.04	399875	0	F	6	          Enterobacteriaceae
+ 19.04	399875	52426	G	7	            Escherichia
+ 16.55	347449	347449	S	8	              Escherichia coli
+ 12.37	259801	0	O	9	        Pseudomonadales
+ 12.37	259801	0	F	10	          Pseudomonadaceae
+ 12.37	259801	26309	G	11	            Pseudomonas
+  6.55	137446	137446	S	12	              Pseudomonas putida
+  4.57	96046	96046	S	13	              Pseudomonas fluorescens
+  7.30	153332	0	C	14	      Betaproteobacteria
+  7.30	153332	0	O	15	        Burkholderiales
+  7.30	153332	0	F	16	          Burkholderiaceae
+  7.30	153332	7727	G	17	            Cupriavidus
+  6.93	145605	145605	S	18	              Cupriavidus necator
+  2.62	54930	0	C	19	      Alphaproteobacteria
+  2.62	54930	0	O	20	        Hyphomicrobiales
+  2.62	54930	0	F	21	          Rhizobiaceae
+  2.62	54930	7322	G	22	            Rhizobium
+  2.27	47608	47608	S	23	              Rhizobium leguminosarum
+ 36.51	766765	0	P	24	    Bacillota
+ 26.65	559638	0	C	25	      Clostridia
+ 26.65	559638	0	O	26	        Eubacteriales
+ 21.88	459574	0	F	27	          Clostridiaceae
+ 21.88	459574	57934	G	28	            Clostridium
+  9.63	202277	202277	S	29	              Clostridium autoethanogenum
+  9.49	199363	199363	S	30	              Clostridium ljungdahlii
+  4.76	100064	0	F	31	          Eubacteriaceae
+  4.76	100064	8801	G	32	            Acetobacterium
+  4.35	91263	91263	S	33	              Acetobacterium woodii
+  9.86	207127	0	C	34	      Bacilli
+  5.51	115732	0	O	35	        Bacillales
+  5.51	115732	0	F	36	          Bacillaceae
+  5.51	115732	5871	G	37	            Bacillus
+  5.23	109861	109861	S	38	              Bacillus subtilis
+  4.35	91395	0	O	39	        Lactobacillales
+  4.35	91395	0	F	40	          Lactobacillaceae
+  4.35	91395	6468	G	41	            Lactiplantibacillus
+  4.04	84927	84927	S	42	              Lactiplantibacillus plantarum
+  5.22	109618	0	P	43	    Actinomycetota
+  5.22	109618	0	C	44	      Actinomycetes
+  5.22	109618	0	O	45	        Mycobacteriales
+  5.22	109618	0	F	46	          Corynebacteriaceae
+  5.22	109618	10258	G	47	            Corynebacterium
+  4.73	99360	99360	S	48	              Corynebacterium glutamicum
+  3.81	80040	0	P	49	    Bacteroidota
+  3.81	80040	0	C	50	      Bacteroidia
+  3.81	80040	0	O	51	        Bacteroidales
+  3.81	80040	0	F	52	          Bacteroidaceae
+  3.81	80040	4302	G	53	            Bacteroides
+  3.61	75738	75738	S	54	              Bacteroides thetaiotaomicron
+  0.79	16623	0	D	55	  Archaea
+  0.79	16623	0	P	56	    Euryarchaeota
+  0.49	10234	0	C	57	      Methanobacteria
+  0.49	10234	0	O	58	        Methanobacteriales
+  0.49	10234	0	F	59	          Methanobacteriaceae
+  0.49	10234	1508	G	60	            Methanobacterium
+  0.42	8726	8726	S	61	              Methanobacterium formicicum
+  0.30	6389	0	C	62	      Methanomicrobia
+  0.30	6389	0	O	63	        Methanosarcinales
+  0.30	6389	0	F	64	          Methanosarcinaceae
+  0.30	6389	595	G	65	            Methanosarcina
+  0.28	5794	5794	S	66	              Methanosarcina barkeri
+  0.23	4933	0	D	67	  Eukaryota
+  0.23	4933	0	P	68	    Chordata
+  0.23	4933	0	C	69	      Mammalia
+  0.23	4933	0	O	70	        Primates
+  0.23	4933	0	F	71	          Hominidae
+  0.23	4933	719	G	72	            Homo
+  0.20	4214	4214	S	73	              Homo sapiens

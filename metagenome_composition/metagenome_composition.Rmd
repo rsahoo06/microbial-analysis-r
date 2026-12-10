@@ -1,0 +1,598 @@
+---
+title: "Metagenome Community Composition"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+<!--
+HOW TO USE THIS FILE
+  1. Edit ONLY the block in "Step 1" below: point DATA_DIR at your reports
+     and set TAXA_LEVEL.
+  2. Click "Knit" in RStudio (or run rmarkdown::render("metagenome_composition.Rmd")).
+  3. Open the HTML report. Every figure and table is also saved to OUTPUT_DIR.
+-->
+
+# Step 1 · Your settings
+
+**This is the only block you need to edit.** Everything below it runs on its own.
+
+```{r user-inputs, echo=TRUE}
+## ======================= EDIT THIS BLOCK ONLY =======================
+
+# 1. Folder holding ONE taxonomic report per sample.
+#    Accepted: Kraken2 reports, Bracken reports (bracken -w), or MetaPhlAn profiles.
+#    The sample name is taken from the file name (e.g. "Reactor1_Day7.kreport" -> "Reactor1_Day7").
+DATA_DIR <- "example_data/kraken_reports"
+
+# 2. Taxonomic level to plot:
+#       1 = Domain    2 = Phylum    3 = Class    4 = Order
+#       5 = Family    6 = Genus     7 = Species
+TAXA_LEVEL <- 7
+
+# 3. (Optional) sample sheet: a CSV with a "sample" column matching the file
+#    names, plus any of these optional columns:
+#       label  - the name to print on the chart (default: the sample name)
+#       group  - splits the chart into panels (e.g. "Day 0", "Day 7")
+#       order  - a number setting the left-to-right order of the bars
+#    When a sample sheet is used, ONLY the samples listed in it are plotted.
+#    Set to NA if you don't have one.
+METADATA_FILE <- "example_data/metadata.csv"
+
+# 4. Which domain(s) to keep. "Bacteria" shows only the bacterial consortium
+#    (host, viral and archaeal reads are left out of the percentages).
+#    Use c("Bacteria", "Archaea") for both, or NA to keep everything.
+KEEP_DOMAINS <- "Bacteria"
+
+# 5. How many taxa to name on the chart. The rest are grouped into "Other".
+#    8 or fewer keeps every color easy to tell apart.
+TOP_N <- 8
+
+# 6. A taxon must reach at least this percent in at least one sample to be
+#    named; anything smaller always goes into "Other".
+MIN_PERCENT <- 0.5
+
+# 7. Also make one overview chart for every taxonomic level (Domain -> Species)?
+PLOT_ALL_LEVELS <- TRUE
+
+# 8. Where to save figures (PNG, and PDF if SAVE_PDF is TRUE) and tables (CSV).
+OUTPUT_DIR <- "output"
+SAVE_PDF   <- TRUE
+
+## ====================================================================
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+
+needed  <- c("ggplot2", "dplyr", "tidyr", "scales", "knitr")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing) > 0) install.packages(missing, repos = "https://cloud.r-project.org")
+
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+})
+
+dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Step 2 · Checking your settings
+
+```{r check-settings}
+LEVELS <- data.frame(
+  level  = 1:7,
+  name   = c("Domain", "Phylum", "Class", "Order", "Family", "Genus", "Species"),
+  kraken = c("D", "P", "C", "O", "F", "G", "S"),   # Kraken2 / Bracken rank codes
+  mpa    = c("k", "p", "c", "o", "f", "g", "s"),   # MetaPhlAn clade prefixes
+  stringsAsFactors = FALSE
+)
+
+if (!(TAXA_LEVEL %in% LEVELS$level)) {
+  stop("TAXA_LEVEL must be a whole number from 1 (Domain) to 7 (Species). You entered: ", TAXA_LEVEL)
+}
+if (!dir.exists(DATA_DIR)) {
+  stop("DATA_DIR folder not found: '", DATA_DIR, "'. Check the path in Step 1 ",
+       "(it is relative to the folder this .Rmd file is in).")
+}
+if (!is.na(METADATA_FILE) && !file.exists(METADATA_FILE)) {
+  stop("METADATA_FILE not found: '", METADATA_FILE, "'. Fix the path or set it to NA.")
+}
+
+LEVEL_NAME <- LEVELS$name[TAXA_LEVEL]
+USE_DOMAIN_FILTER <- !all(is.na(KEEP_DOMAINS))
+DOMAIN_TEXT <- if (USE_DOMAIN_FILTER) paste(KEEP_DOMAINS, collapse = " + ") else "all domains"
+
+cat("Plotting level:  ", TAXA_LEVEL, "=", LEVEL_NAME, "\n")
+cat("Keeping domains: ", DOMAIN_TEXT, "\n")
+cat("Taxa named:      top", TOP_N, "(minimum", MIN_PERCENT, "% in at least one sample)\n")
+```
+
+# Step 3 · Reading the reports
+
+```{r read-functions}
+KNOWN_DOMAINS <- c("Bacteria", "Archaea", "Eukaryota", "Viruses")
+
+clean_sample_name <- function(path) {
+  s <- basename(path)
+  repeat {
+    s2 <- sub("\\.(gz|kreport2?|kraken2?|report|breport|bracken|txt|tsv|tab|profile|mpa)$",
+              "", s, ignore.case = TRUE)
+    if (s2 == s) break
+    s <- s2
+  }
+  s
+}
+
+detect_format <- function(path) {
+  lines <- readLines(path, n = 100, warn = FALSE)
+  body  <- lines[!startsWith(lines, "#") & nzchar(trimws(lines))]
+  if (length(body) == 0) stop("File is empty: ", basename(path))
+  if (any(grepl("mpa_v|clade_name", lines)) || any(grepl("^(k__|d__|UNCLASSIFIED)", body))) {
+    return("metaphlan")
+  }
+  f <- strsplit(body[1], "\t")[[1]]
+  if (length(f) %in% c(6, 8) && !is.na(suppressWarnings(as.numeric(f[2])))) return("kraken")
+  stop("Could not recognise the format of '", basename(path), "'. ",
+       "Expected a Kraken2/Bracken report or a MetaPhlAn profile.")
+}
+
+# Kraken2 / Bracken report: pct, clade reads, direct reads, rank code, taxid, indented name
+parse_kraken <- function(path, sample) {
+  x <- utils::read.delim(path, header = FALSE, quote = "", comment.char = "",
+                         stringsAsFactors = FALSE, strip.white = FALSE)
+  if (ncol(x) == 8) x <- x[, c(1, 2, 3, 6, 7, 8)]   # report made with --report-minimizer-data
+  names(x) <- c("pct", "clade_reads", "taxon_reads", "rank", "taxid", "name_raw")
+
+  depth <- nchar(sub("^( *).*$", "\\1", x$name_raw)) / 2
+  name  <- trimws(x$name_raw)
+  rank  <- x$rank
+  # Some newer taxonomies label domains with an unranked code; catch them by name.
+  rank[grepl("^R[0-9]*$", rank) & name %in% KNOWN_DOMAINS] <- "D"
+
+  # Walk down the (indented) tree and remember which domain each row sits under.
+  domain <- rep(NA_character_, nrow(x))
+  cur <- NA_character_; cur_depth <- Inf
+  for (i in seq_len(nrow(x))) {
+    if (rank[i] == "D") {
+      cur <- name[i]; cur_depth <- depth[i]
+    } else if (depth[i] <= cur_depth) {
+      cur <- NA_character_; cur_depth <- Inf
+    }
+    domain[i] <- cur
+  }
+
+  total <- sum(x$clade_reads[rank %in% c("U", "R")])
+  unclassified <- sum(x$clade_reads[rank == "U"])
+  keep <- rank %in% LEVELS$kraken
+
+  list(
+    taxa = data.frame(sample = sample,
+                      level = match(rank[keep], LEVELS$kraken),
+                      taxon = name[keep],
+                      domain = domain[keep],
+                      reads = as.numeric(x$clade_reads[keep]),
+                      pct_total = 100 * as.numeric(x$clade_reads[keep]) / total,
+                      stringsAsFactors = FALSE),
+    info = data.frame(sample = sample, format = "Kraken2/Bracken",
+                      total_reads = total,
+                      pct_unclassified = if (total > 0) 100 * unclassified / total else NA_real_,
+                      stringsAsFactors = FALSE)
+  )
+}
+
+# MetaPhlAn profile: clade_name (k__X|p__Y|...), taxid, relative abundance (%)
+parse_metaphlan <- function(path, sample) {
+  lines <- readLines(path, warn = FALSE)
+  body  <- lines[!startsWith(lines, "#") & nzchar(trimws(lines))]
+  f     <- strsplit(body, "\t")
+  clade <- vapply(f, `[`, "", 1)
+  ab    <- suppressWarnings(as.numeric(vapply(f, function(v) if (length(v) >= 3) v[3] else v[2], "")))
+
+  last <- sub(".*\\|", "", clade)
+  code <- ifelse(grepl("^[a-z]__", last), substr(last, 1, 1), NA)
+  code[code == "d"] <- "k"
+  lvl  <- match(code, LEVELS$mpa)
+  dom  <- sub("\\|.*", "", clade)
+  dom  <- ifelse(grepl("^[kd]__", dom), sub("^[kd]__", "", dom), NA)
+  keep <- !is.na(lvl) & !is.na(ab)
+
+  list(
+    taxa = data.frame(sample = sample,
+                      level = lvl[keep],
+                      taxon = gsub("_", " ", sub("^[a-z]__", "", last[keep])),
+                      domain = dom[keep],
+                      reads = NA_real_,
+                      pct_total = ab[keep],
+                      stringsAsFactors = FALSE),
+    info = data.frame(sample = sample, format = "MetaPhlAn",
+                      total_reads = NA_real_,
+                      pct_unclassified = sum(ab[clade == "UNCLASSIFIED"], na.rm = TRUE),
+                      stringsAsFactors = FALSE)
+  )
+}
+```
+
+```{r read-data}
+files <- list.files(DATA_DIR, full.names = TRUE)
+files <- files[!dir.exists(files) & !startsWith(basename(files), ".") &
+               !grepl("\\.(csv|xlsx?|md|html|pdf|png|R|Rmd)$", files, ignore.case = TRUE)]
+if (length(files) == 0) stop("No report files found in '", DATA_DIR, "'.")
+
+parsed <- lapply(files, function(f) {
+  s <- clean_sample_name(f)
+  if (detect_format(f) == "kraken") parse_kraken(f, s) else parse_metaphlan(f, s)
+})
+tax         <- bind_rows(lapply(parsed, `[[`, "taxa"))
+sample_info <- bind_rows(lapply(parsed, `[[`, "info"))
+
+if (any(duplicated(sample_info$sample))) {
+  stop("Two report files give the same sample name: ",
+       paste(unique(sample_info$sample[duplicated(sample_info$sample)]), collapse = ", "))
+}
+
+# Merge taxa that appear twice under the same name (e.g. different taxids).
+tax <- tax %>%
+  group_by(sample, level, taxon, domain) %>%
+  summarise(reads = sum(reads), pct_total = sum(pct_total), .groups = "drop")
+
+HAS_READS <- all(sample_info$format == "Kraken2/Bracken")
+if (length(unique(sample_info$format)) > 1) {
+  warning("The folder mixes Kraken2/Bracken and MetaPhlAn files. Percentages will plot, ",
+          "but read-count charts are skipped.")
+}
+```
+
+# Step 4 · Samples
+
+```{r samples}
+samples <- data.frame(sample = sample_info$sample, stringsAsFactors = FALSE)
+
+if (!is.na(METADATA_FILE)) {
+  meta <- utils::read.csv(METADATA_FILE, stringsAsFactors = FALSE, check.names = FALSE,
+                          strip.white = TRUE)
+  names(meta) <- tolower(trimws(names(meta)))
+  if (!"sample" %in% names(meta)) stop("The sample sheet needs a column called 'sample'.")
+  meta$sample <- as.character(meta$sample)
+
+  not_found <- setdiff(meta$sample, samples$sample)
+  if (length(not_found) > 0) {
+    warning("In the sample sheet but no matching report file: ", paste(not_found, collapse = ", "))
+  }
+  left_out <- setdiff(samples$sample, meta$sample)
+  if (length(left_out) > 0) {
+    message("Report files not in the sample sheet (not plotted): ", paste(left_out, collapse = ", "))
+  }
+  samples <- meta %>% filter(sample %in% samples$sample)
+  if (nrow(samples) == 0) stop("None of the samples in the sample sheet match a report file name.")
+  if ("order" %in% names(samples)) samples <- samples %>% arrange(as.numeric(order))
+}
+
+if (!"label" %in% names(samples)) samples$label <- samples$sample
+samples$label[is.na(samples$label) | samples$label == ""] <-
+  samples$sample[is.na(samples$label) | samples$label == ""]
+samples$label <- as.character(samples$label)
+# Labels may repeat across groups (e.g. "Reactor 1" on Day 0 and Day 7). Table
+# columns still need unique names, so those get the group added.
+samples$col_label <- samples$label
+dup <- duplicated(samples$label) | duplicated(samples$label, fromLast = TRUE)
+if (any(dup) && "group" %in% names(samples)) {
+  samples$col_label[dup] <- paste0(samples$label[dup], " (", samples$group[dup], ")")
+}
+samples$col_label <- make.unique(samples$col_label, sep = " ")
+X_LABELS <- stats::setNames(samples$label, samples$sample)
+
+HAS_GROUPS <- "group" %in% names(samples) && length(unique(samples$group)) > 1
+if (HAS_GROUPS) {
+  samples$group <- factor(samples$group, levels = unique(samples$group))
+}
+
+tax <- tax %>% filter(sample %in% samples$sample)
+
+# Figure size grows with the number of samples.
+N_SAMPLES <- nrow(samples)
+FIG_W <- min(max(7, 2.5 + 0.55 * N_SAMPLES + 2.5), 30)
+FIG_H <- 6
+ROTATE_LABELS <- N_SAMPLES > 6 || max(nchar(samples$label)) > 10
+
+summary_tbl <- samples %>%
+  select(sample, label, any_of("group")) %>%
+  left_join(sample_info, by = "sample")
+knitr::kable(summary_tbl, digits = 1,
+             col.names = gsub("_", " ", names(summary_tbl)),
+             caption = "Samples included in this report")
+write.csv(summary_tbl, file.path(OUTPUT_DIR, "sample_summary.csv"), row.names = FALSE)
+```
+
+```{r plot-helpers}
+# Categorical palette, assigned in a fixed order (most abundant taxon = first color).
+PALETTE     <- c("#257de0", "#f47230", "#00b894", "#f2a600",
+                 "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+PALETTE_EXT <- c("#1757ac", "#b5501c", "#007a62", "#a87400",
+                 "#b3477a", "#005c0f", "#4a33a8", "#a82f30")
+OTHER_COLOR <- "#c2c2c2"
+
+if (TOP_N > length(PALETTE)) {
+  message("TOP_N is above 8: extra taxa get darker shades that are harder to tell apart.")
+}
+
+taxa_colors <- function(taxa) {
+  taxa <- setdiff(taxa, "Other")
+  pal  <- c(PALETTE, PALETTE_EXT)
+  if (length(taxa) > length(pal)) {
+    pal <- c(pal, grDevices::hcl.colors(length(taxa) - length(pal), "Dark 3"))
+  }
+  c(stats::setNames(pal[seq_along(taxa)], taxa), Other = OTHER_COLOR)
+}
+
+theme_report <- function() {
+  theme_minimal(base_size = 12) +
+    theme(
+      text               = element_text(colour = "#191919"),
+      axis.text          = element_text(colour = "#666666"),
+      axis.title         = element_text(colour = "#666666"),
+      plot.subtitle      = element_text(colour = "#666666"),
+      plot.title         = element_text(face = "bold"),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.y = element_line(colour = "#e7e7e7", linewidth = 0.3),
+      axis.line.x        = element_line(colour = "#c2c2c2", linewidth = 0.4),
+      legend.position    = "right",
+      legend.key.size    = unit(0.45, "cm"),
+      strip.text         = element_text(face = "bold", colour = "#191919"),
+      axis.text.x        = if (ROTATE_LABELS) element_text(angle = 45, hjust = 1, vjust = 1)
+                           else element_text()
+    )
+}
+
+# Relative abundance table for one level (percent of the kept domain(s) at that level).
+level_table <- function(lvl, domains = KEEP_DOMAINS) {
+  d <- tax %>% filter(level == lvl)
+  if (!all(is.na(domains))) d <- d %>% filter(domain %in% domains)
+  d %>%
+    group_by(sample) %>%
+    mutate(rel_abund = if (sum(pct_total) > 0) 100 * pct_total / sum(pct_total) else 0) %>%
+    ungroup()
+}
+
+# Keep the TOP_N most abundant taxa (mean across samples); fold the rest into "Other".
+collapse_taxa <- function(d, top_n = TOP_N, min_pct = MIN_PERCENT) {
+  full <- d %>%
+    select(sample, taxon, reads, rel_abund) %>%
+    complete(sample = samples$sample, taxon, fill = list(rel_abund = 0, reads = 0))
+  ranking <- full %>%
+    group_by(taxon) %>%
+    summarise(mean = mean(rel_abund), max = max(rel_abund), .groups = "drop") %>%
+    filter(max >= min_pct) %>%
+    arrange(desc(mean))
+  top <- head(ranking$taxon, top_n)
+
+  out <- full %>%
+    mutate(taxon = ifelse(taxon %in% top, taxon, "Other")) %>%
+    group_by(sample, taxon) %>%
+    summarise(rel_abund = sum(rel_abund), reads = sum(reads), .groups = "drop")
+  lv <- c(top, if (any(out$taxon == "Other" & out$rel_abund > 0)) "Other")
+  out %>%
+    filter(taxon %in% lv) %>%
+    mutate(taxon = factor(taxon, levels = lv)) %>%
+    left_join(samples %>% select(sample, label, col_label, any_of("group")), by = "sample") %>%
+    mutate(sample = factor(sample, levels = samples$sample))
+}
+
+stacked_bar <- function(d, title, subtitle = NULL, y = "rel_abund",
+                        ylab = "Relative abundance", percent = TRUE) {
+  p <- ggplot(d, aes(x = sample, y = .data[[y]], fill = taxon)) +
+    scale_x_discrete(labels = X_LABELS) +
+    geom_col(width = 0.75, colour = "white", linewidth = 0.3,
+             position = position_stack(reverse = TRUE)) +
+    scale_fill_manual(values = taxa_colors(levels(d$taxon)), name = NULL,
+                      guide = guide_legend(reverse = TRUE)) +
+    scale_y_continuous(
+      expand = expansion(mult = c(0, 0.02)),
+      labels = if (percent) function(v) paste0(v, "%") else scales::label_comma()
+    ) +
+    labs(title = title, subtitle = subtitle, x = NULL, y = ylab) +
+    theme_report()
+  if (HAS_GROUPS) p <- p + facet_grid(~ group, scales = "free_x", space = "free_x")
+  p
+}
+
+save_plot <- function(p, name, w = FIG_W, h = FIG_H) {
+  ggsave(file.path(OUTPUT_DIR, paste0(name, ".png")), p, width = w, height = h,
+         dpi = 300, bg = "white")
+  if (SAVE_PDF) ggsave(file.path(OUTPUT_DIR, paste0(name, ".pdf")), p, width = w, height = h)
+  invisible(p)
+}
+
+level_slug <- tolower(LEVEL_NAME)
+```
+
+# Step 5 · Composition at the `r LEVEL_NAME` level
+
+Percentages are out of all reads assigned to the `r LEVEL_NAME` level within `r DOMAIN_TEXT`.
+Reads that could not be resolved to `r LEVEL_NAME` are not counted here (see Step 6).
+
+```{r main-plot, fig.width=FIG_W, fig.height=FIG_H}
+lvl_tbl <- level_table(TAXA_LEVEL)
+if (nrow(lvl_tbl) == 0) {
+  stop("No taxa found at the ", LEVEL_NAME, " level for ", DOMAIN_TEXT,
+       ". Check KEEP_DOMAINS and TAXA_LEVEL.")
+}
+main_df <- collapse_taxa(lvl_tbl)
+
+p_main <- stacked_bar(
+  main_df,
+  title    = paste0("Community composition · ", LEVEL_NAME),
+  subtitle = paste0(DOMAIN_TEXT, " · top ", nlevels(main_df$taxon) - ("Other" %in% levels(main_df$taxon)),
+                    " taxa named, the rest grouped as Other")
+)
+p_main
+save_plot(p_main, paste0("01_composition_", level_slug))
+```
+
+```{r main-table}
+wide_top <- main_df %>%
+  arrange(sample) %>%
+  select(taxon, col_label, rel_abund) %>%
+  pivot_wider(names_from = col_label, values_from = rel_abund, values_fill = 0) %>%
+  arrange(taxon)
+knitr::kable(wide_top, digits = 1,
+             caption = paste0("Relative abundance (%) at the ", LEVEL_NAME, " level (as plotted)"))
+
+wide_all <- lvl_tbl %>%
+  arrange(match(sample, samples$sample)) %>%
+  left_join(samples %>% select(sample, col_label), by = "sample") %>%
+  select(taxon, col_label, rel_abund) %>%
+  pivot_wider(names_from = col_label, values_from = rel_abund, values_fill = 0)
+wide_all <- wide_all[order(-rowMeans(as.matrix(wide_all[, -1, drop = FALSE]))), ]
+
+write.csv(wide_top, file.path(OUTPUT_DIR, paste0("abundance_", level_slug, "_plotted.csv")), row.names = FALSE)
+write.csv(wide_all, file.path(OUTPUT_DIR, paste0("abundance_", level_slug, "_all_taxa.csv")), row.names = FALSE)
+```
+
+# Step 6 · Where did the reads go?
+
+```{r read-fate, fig.width=FIG_W, fig.height=FIG_H, eval=HAS_READS}
+# Uses read counts, so it is only drawn for Kraken2/Bracken reports.
+dom_reads <- tax %>% filter(level == 1)
+kept_dom  <- if (USE_DOMAIN_FILTER) dom_reads %>% filter(domain %in% KEEP_DOMAINS) else dom_reads
+at_level  <- level_table(TAXA_LEVEL) %>% group_by(sample) %>% summarise(at_level = sum(reads), .groups = "drop")
+
+fate <- sample_info %>%
+  filter(sample %in% samples$sample) %>%
+  left_join(kept_dom %>% group_by(sample) %>% summarise(kept = sum(reads), .groups = "drop"), by = "sample") %>%
+  left_join(at_level, by = "sample") %>%
+  mutate(across(c(kept, at_level), ~ coalesce(.x, 0)),
+         unclassified = total_reads * pct_unclassified / 100,
+         assigned     = at_level,
+         unresolved   = pmax(kept - at_level, 0),
+         other        = pmax(total_reads - unclassified - kept, 0)) %>%
+  select(sample, assigned, unresolved, other, unclassified, total_reads) %>%
+  pivot_longer(c(assigned, unresolved, other, unclassified), names_to = "category", values_to = "reads") %>%
+  mutate(pct = ifelse(total_reads > 0, 100 * reads / total_reads, 0))
+
+fate_labels <- c(
+  assigned     = paste0(DOMAIN_TEXT, ": assigned to a ", tolower(LEVEL_NAME)),
+  unresolved   = paste0(DOMAIN_TEXT, ": not resolved to ", tolower(LEVEL_NAME)),
+  other        = "Other domains / unplaced (e.g. host, viral)",
+  unclassified = "Unclassified"
+)
+if (!USE_DOMAIN_FILTER) fate <- fate %>% filter(category != "other")
+fate <- fate %>%
+  mutate(category = factor(fate_labels[category], levels = fate_labels)) %>%
+  left_join(samples %>% select(sample, label, any_of("group")), by = "sample") %>%
+  mutate(sample = factor(sample, levels = samples$sample))
+
+fate_cols <- stats::setNames(c(PALETTE[1], PALETTE[3], PALETTE[2], OTHER_COLOR), fate_labels)
+
+p_fate <- ggplot(fate, aes(x = sample, y = pct, fill = category)) +
+  scale_x_discrete(labels = X_LABELS) +
+  geom_col(width = 0.75, colour = "white", linewidth = 0.3,
+           position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = fate_cols, name = NULL, guide = guide_legend(reverse = TRUE)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.02)), labels = function(v) paste0(v, "%")) +
+  labs(title = "Read classification summary",
+       subtitle = "Share of all sequenced reads in each category",
+       x = NULL, y = "Percent of total reads") +
+  theme_report()
+if (HAS_GROUPS) p_fate <- p_fate + facet_grid(~ group, scales = "free_x", space = "free_x")
+p_fate
+save_plot(p_fate, "02_read_classification")
+write.csv(fate %>% select(sample, label, category, reads, pct),
+          file.path(OUTPUT_DIR, "read_classification.csv"), row.names = FALSE)
+```
+
+```{r read-fate-skip, echo=FALSE, results="asis", eval=!HAS_READS}
+cat("*Skipped: MetaPhlAn profiles report percentages, not read counts.*\n")
+```
+
+# Step 7 · Read counts at the `r LEVEL_NAME` level
+
+```{r abs-plot, fig.width=FIG_W, fig.height=FIG_H, eval=HAS_READS}
+p_abs <- stacked_bar(
+  main_df, y = "reads", percent = FALSE, ylab = "Reads",
+  title    = paste0("Read counts · ", LEVEL_NAME),
+  subtitle = "Same taxa and colors as Step 5, shown as raw read counts (bar height = sequencing depth)"
+)
+p_abs
+save_plot(p_abs, paste0("03_read_counts_", level_slug))
+```
+
+```{r abs-skip, echo=FALSE, results="asis", eval=!HAS_READS}
+cat("*Skipped: MetaPhlAn profiles report percentages, not read counts.*\n")
+```
+
+# Step 8 · Heatmap of the most abundant taxa
+
+```{r heatmap, fig.width=FIG_W, fig.height=max(4, 0.32 * min(20, length(unique(lvl_tbl$taxon))) + 2)}
+top20 <- lvl_tbl %>%
+  complete(sample = samples$sample, taxon, fill = list(rel_abund = 0)) %>%
+  group_by(taxon) %>% summarise(mean = mean(rel_abund), .groups = "drop") %>%
+  arrange(desc(mean)) %>% head(20) %>% pull(taxon)
+
+heat_df <- lvl_tbl %>%
+  filter(taxon %in% top20) %>%
+  complete(sample = samples$sample, taxon, fill = list(rel_abund = 0)) %>%
+  left_join(samples %>% select(sample, label, any_of("group")), by = "sample") %>%
+  mutate(sample = factor(sample, levels = samples$sample),
+         taxon = factor(taxon, levels = rev(top20)),
+         fill  = ifelse(rel_abund > 0, rel_abund, NA))
+
+p_heat <- ggplot(heat_df, aes(x = sample, y = taxon, fill = fill)) +
+  scale_x_discrete(labels = X_LABELS) +
+  geom_tile(colour = "white", linewidth = 0.6) +
+  scale_fill_gradient(low = "#cce3fd", high = "#0e3d7e", trans = "log10",
+                      na.value = "#f3f3f3", name = "% (log scale)",
+                      labels = function(v) format(v, drop0trailing = TRUE)) +
+  labs(title = paste0("Top ", length(top20), " taxa · ", LEVEL_NAME),
+       subtitle = "Relative abundance; light grey = not detected", x = NULL, y = NULL) +
+  theme_report() +
+  theme(panel.grid = element_blank(), axis.line.x = element_blank())
+if (HAS_GROUPS) p_heat <- p_heat + facet_grid(~ group, scales = "free_x", space = "free_x")
+p_heat
+save_plot(p_heat, paste0("04_heatmap_", level_slug),
+          h = max(4, 0.32 * length(top20) + 2))
+```
+
+# Step 9 · Overview at every taxonomic level
+
+```{r all-levels, fig.width=FIG_W, fig.height=FIG_H, results="asis", eval=PLOT_ALL_LEVELS}
+for (lvl in LEVELS$level) {
+  nm <- LEVELS$name[lvl]
+  cat("\n\n## ", nm, "\n\n", sep = "")
+  # At the Domain level every domain is shown, so you can see how much is host/viral/archaeal.
+  d <- if (lvl == 1) level_table(1, domains = NA) else level_table(lvl)
+  if (nrow(d) == 0) {
+    cat("*No taxa found at this level.*\n\n")
+    next
+  }
+  p <- stacked_bar(
+    collapse_taxa(d),
+    title    = paste0("Community composition · ", nm),
+    subtitle = if (lvl == 1) "All domains" else DOMAIN_TEXT
+  )
+  print(p)
+  save_plot(p, sprintf("05_overview_%d_%s", lvl, tolower(nm)))
+  cat("\n\n")
+}
+```
+
+# Step 10 · Output files
+
+```{r outputs}
+out_files <- list.files(OUTPUT_DIR)
+cat("Saved", length(out_files), "files to", normalizePath(OUTPUT_DIR), "\n\n")
+cat(paste0("  ", out_files), sep = "\n")
+```
+
+<details><summary>Session info (for reproducibility)</summary>
+
+```{r session-info}
+sessionInfo()
+```
+
+</details>

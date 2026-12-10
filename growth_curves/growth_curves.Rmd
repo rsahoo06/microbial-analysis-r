@@ -1,0 +1,582 @@
+---
+title: "Bacterial Growth Curves"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+<!--
+HOW TO USE THIS FILE
+  1. Export your plate reader run as CSV (or tab-separated text).
+  2. Say which sample is in which well: fill in plate_map.csv (Option A)
+     or type the wells into PLATE_MAP below (Option B).
+  3. Edit ONLY the block in "Step 1", then click "Knit".
+-->
+
+# Step 1 · Your settings
+
+**This is the only block you need to edit.** Everything below it runs on its own.
+
+```{r user-inputs, echo=TRUE}
+## ======================= EDIT THIS BLOCK ONLY =======================
+
+# 1. Plate reader export (.csv, .tsv or .txt). One column of time points and
+#    one column per well (A1, A2, ... H12). Extra lines above the table
+#    (instrument info, etc.) are skipped automatically.
+OD_FILE <- "example_data/plate_reader_OD600.csv"
+
+# 2. Name of the time column, and how time is written in it:
+#    "auto", "hh:mm:ss", "seconds", "minutes" or "hours".
+TIME_COLUMN <- "Time"
+TIME_FORMAT <- "auto"
+
+# 3. Which sample is in which well.
+#    Option A - a plate map file (set PLATE_MAP_FILE to its path). Either:
+#      * a plate-shaped grid: first column = row letters A-H, column headers 1-12,
+#        each cell = the sample name (leave empty wells blank), or
+#      * a two-column list with headers "well" and "sample".
+#    Option B - set PLATE_MAP_FILE <- NA and type the wells here.
+#      Ranges work: "A1:A3" = A1, A2, A3;  "A1:B2" = A1, A2, B1, B2.
+PLATE_MAP_FILE <- "example_data/plate_map.csv"
+
+PLATE_MAP <- list(
+  "Strain A"  = c("A1:A3"),
+  "Strain B"  = c("B1:B3"),
+  "Blank"     = c("H1:H3")
+)
+
+# 4. The sample name used for media-only (blank) wells. Their average is
+#    subtracted from every other well at each time point. NA = no blank wells.
+BLANK_NAME <- "Blank"
+
+# 5. Smoothing: a moving average over K consecutive readings.
+#    1 = no smoothing; 3-7 suits readings every 10-15 min. Bigger = smoother.
+SMOOTH_K <- 5
+
+# 6. Normalization applied after blank subtraction and smoothing:
+#      "none"             - blank-corrected OD
+#      "subtract_initial" - every curve starts at 0 (OD minus its first reading)
+#      "max"              - every curve is scaled to end at a maximum of 1
+NORMALIZATION <- "subtract_initial"
+
+# 7. Chart labels and options.
+PLOT_TITLE    <- "Bacterial growth curves"
+Y_AXIS_LABEL  <- "OD600"
+TIME_UNITS    <- "hours"     # x-axis units: "minutes" or "hours"
+LOG_Y         <- FALSE       # TRUE = log-scale y-axis (only used with NORMALIZATION = "none")
+SAMPLES_TO_PLOT <- NA        # NA = all, or e.g. c("Strain A", "Strain B") (also sets the order)
+SAMPLE_COLORS   <- NA        # NA = automatic, or e.g. c("Strain A" = "#257de0", "Strain B" = "#f47230")
+
+# 8. Growth-rate calculation: the steepest stretch of ln(OD) over this many
+#    consecutive readings gives the maximum specific growth rate.
+GROWTH_RATE_WINDOW <- 5
+
+# 9. Where to save figures (PNG, and PDF if SAVE_PDF is TRUE) and tables (CSV).
+OUTPUT_DIR <- "output"
+SAVE_PDF   <- TRUE
+
+## ====================================================================
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+
+needed  <- c("ggplot2", "dplyr", "tidyr", "knitr")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing) > 0) install.packages(missing, repos = "https://cloud.r-project.org")
+
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+})
+
+dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Step 2 · Checking your settings
+
+```{r check-settings}
+if (!file.exists(OD_FILE)) {
+  stop("OD_FILE not found: '", OD_FILE, "'. Check the path in Step 1 ",
+       "(it is relative to the folder this .Rmd file is in).")
+}
+if (!is.na(PLATE_MAP_FILE) && !file.exists(PLATE_MAP_FILE)) {
+  stop("PLATE_MAP_FILE not found: '", PLATE_MAP_FILE, "'. Fix the path, or set it to NA to use PLATE_MAP.")
+}
+if (!NORMALIZATION %in% c("none", "subtract_initial", "max")) {
+  stop('NORMALIZATION must be "none", "subtract_initial" or "max".')
+}
+if (!TIME_UNITS %in% c("minutes", "hours")) stop('TIME_UNITS must be "minutes" or "hours".')
+if (!TIME_FORMAT %in% c("auto", "hh:mm:ss", "seconds", "minutes", "hours")) {
+  stop('TIME_FORMAT must be "auto", "hh:mm:ss", "seconds", "minutes" or "hours".')
+}
+SMOOTH_K <- max(1, round(SMOOTH_K))
+if (LOG_Y && NORMALIZATION != "none") {
+  message("LOG_Y only applies when NORMALIZATION = \"none\"; using a linear axis.")
+  LOG_Y <- FALSE
+}
+
+cat("Data file:     ", OD_FILE, "\n")
+cat("Plate map:     ", if (is.na(PLATE_MAP_FILE)) "typed in PLATE_MAP" else PLATE_MAP_FILE, "\n")
+cat("Smoothing:     ", if (SMOOTH_K == 1) "none" else paste("moving average of", SMOOTH_K, "readings"), "\n")
+cat("Normalization: ", NORMALIZATION, "\n")
+```
+
+# Step 3 · Reading the plate data
+
+```{r read-functions}
+# "A01" -> "A1"; "a1" -> "A1"; anything that isn't a well name is left as is.
+normalize_well <- function(w) {
+  w <- toupper(trimws(w))
+  ifelse(grepl("^[A-P]0*[0-9]{1,2}$", w), sub("^([A-P])0*([0-9]+)$", "\\1\\2", w), w)
+}
+
+# "A1:B3" -> A1 A2 A3 B1 B2 B3
+expand_wells <- function(x) {
+  unlist(lapply(trimws(unlist(strsplit(x, ","))), function(r) {
+    if (!grepl(":", r)) return(normalize_well(r))
+    ends <- normalize_well(strsplit(r, ":")[[1]])
+    rows <- LETTERS[match(substr(ends[1], 1, 1), LETTERS):match(substr(ends[2], 1, 1), LETTERS)]
+    cols <- as.integer(substring(ends[1], 2)):as.integer(substring(ends[2], 2))
+    as.vector(t(outer(rows, cols, paste0)))
+  }))
+}
+
+read_plate_table <- function(path, time_col) {
+  lines <- readLines(path, warn = FALSE)
+  lines <- sub("^﻿", "", lines)   # drop a byte-order mark, if any
+  hdr <- which(grepl(paste0("^\"?", time_col, "\"?\\s*[,\t;]"), lines))[1]
+  if (is.na(hdr)) {
+    stop("Couldn't find a header row starting with '", time_col, "' in ", basename(path),
+         ". Check TIME_COLUMN in Step 1.")
+  }
+  sep <- if (grepl("\t", lines[hdr])) "\t" else if (grepl(";", lines[hdr])) ";" else ","
+  # The table ends at the first empty line after the header.
+  rest  <- lines[(hdr + 1):length(lines)]
+  empty <- which(!nzchar(gsub(paste0("[", sep, "\" ]"), "", rest)))[1]
+  body  <- if (is.na(empty)) rest else rest[seq_len(empty - 1)]
+  utils::read.table(text = c(lines[hdr], body), sep = sep, header = TRUE,
+                    check.names = FALSE, stringsAsFactors = FALSE,
+                    quote = "\"", comment.char = "", na.strings = c("", "NA", "OVRFLW", "?????"))
+}
+
+parse_time_hours <- function(t, fmt) {
+  t <- trimws(as.character(t))
+  if (fmt == "auto") {
+    if (any(grepl(":", t))) {
+      fmt <- "hh:mm:ss"
+    } else {
+      mx  <- max(as.numeric(t), na.rm = TRUE)
+      fmt <- if (mx >= 1000) "seconds" else if (mx > 72) "minutes" else "hours"
+      message("TIME_FORMAT 'auto': time values read as ", fmt,
+              ". If that is wrong, set TIME_FORMAT in Step 1.")
+    }
+  }
+  if (fmt == "hh:mm:ss") {
+    days <- ifelse(grepl("^[0-9]+\\.[0-9]+:", t), as.numeric(sub("\\..*$", "", t)), 0)
+    t    <- sub("^[0-9]+\\.([0-9]+:)", "\\1", t)
+    hrs  <- vapply(strsplit(t, ":"), function(v) {
+      v <- as.numeric(v)
+      if (length(v) == 3) v[1] + v[2] / 60 + v[3] / 3600
+      else if (length(v) == 2) v[1] + v[2] / 60
+      else NA_real_
+    }, numeric(1))
+    return(days * 24 + hrs)
+  }
+  x <- as.numeric(t)
+  switch(fmt, seconds = x / 3600, minutes = x / 60, hours = x)
+}
+
+read_plate_map <- function(path) {
+  pm <- utils::read.csv(path, stringsAsFactors = FALSE, check.names = FALSE,
+                        strip.white = TRUE, colClasses = "character")
+  nm <- tolower(trimws(names(pm)))
+  if (all(c("well", "sample") %in% nm)) {
+    out <- data.frame(well = normalize_well(pm[[which(nm == "well")]]),
+                      sample = trimws(pm[[which(nm == "sample")]]), stringsAsFactors = FALSE)
+  } else {
+    # Plate-shaped grid: first column = row letter, other headers = column numbers.
+    rows <- toupper(trimws(pm[[1]]))
+    grid <- pm[, -1, drop = FALSE]
+    cols <- suppressWarnings(as.integer(names(grid)))
+    if (any(is.na(cols)) || !all(grepl("^[A-P]$", rows))) {
+      stop("The plate map must be either a grid (row letters down the first column, ",
+           "column numbers across the top) or a list with 'well' and 'sample' columns.")
+    }
+    out <- expand.grid(r = seq_along(rows), c = seq_along(cols))
+    out <- data.frame(well   = paste0(rows[out$r], cols[out$c]),
+                      sample = trimws(mapply(function(r, c) grid[r, c], out$r, out$c)),
+                      stringsAsFactors = FALSE)
+  }
+  out[!is.na(out$sample) & out$sample != "", ]
+}
+```
+
+```{r read-data}
+raw <- read_plate_table(OD_FILE, TIME_COLUMN)
+raw$time_h <- parse_time_hours(raw[[TIME_COLUMN]], TIME_FORMAT)
+raw <- raw[!is.na(raw$time_h), ]
+
+value_cols <- setdiff(names(raw), c(TIME_COLUMN, "time_h"))
+well_cols  <- value_cols[grepl("^[A-Pa-p]0*[0-9]{1,2}$", trimws(value_cols))]
+if (length(well_cols) == 0) {
+  # Not named like wells: use every numeric column except temperature-like ones.
+  well_cols <- value_cols[!grepl("^T[^a-z]|temp", value_cols, ignore.case = TRUE)]
+}
+
+long <- raw %>%
+  select(time_h, all_of(well_cols)) %>%
+  mutate(across(all_of(well_cols), ~ suppressWarnings(as.numeric(.x)))) %>%
+  pivot_longer(-time_h, names_to = "well", values_to = "od_raw") %>%
+  mutate(well = normalize_well(well))
+
+plate_map <- if (!is.na(PLATE_MAP_FILE)) {
+  read_plate_map(PLATE_MAP_FILE)
+} else {
+  bind_rows(lapply(names(PLATE_MAP), function(s) {
+    data.frame(well = expand_wells(PLATE_MAP[[s]]), sample = s, stringsAsFactors = FALSE)
+  }))
+}
+plate_map$well <- normalize_well(plate_map$well)
+if (any(duplicated(plate_map$well))) {
+  stop("These wells are assigned to more than one sample: ",
+       paste(unique(plate_map$well[duplicated(plate_map$well)]), collapse = ", "))
+}
+missing_wells <- setdiff(plate_map$well, unique(long$well))
+if (length(missing_wells) > 0) {
+  warning("Wells in the plate map but not in the data file: ", paste(missing_wells, collapse = ", "))
+}
+
+long <- long %>% inner_join(plate_map, by = "well")
+if (nrow(long) == 0) stop("No wells in the data file match the plate map. Check the well names.")
+
+TIME_DIV  <- if (TIME_UNITS == "minutes") 1 / 60 else 1
+TIME_LAB  <- paste0("Time (", TIME_UNITS, ")")
+long$time <- long$time_h / TIME_DIV
+
+cat("Read", length(unique(long$time_h)), "time points from",
+    round(min(long$time_h), 2), "to", round(max(long$time_h), 2), "hours,",
+    length(unique(long$well)), "mapped wells.\n")
+```
+
+# Step 4 · Samples and wells
+
+```{r sample-table}
+well_tbl <- plate_map %>%
+  filter(well %in% long$well) %>%
+  group_by(sample) %>%
+  summarise(wells = paste(well, collapse = ", "), replicates = n(), .groups = "drop")
+knitr::kable(well_tbl, caption = "Wells assigned to each sample")
+```
+
+# Step 5 · Processing: blank → smooth → normalize
+
+```{r processing}
+moving_average <- function(x, k) {
+  if (k <= 1 || length(x) < 2) return(x)
+  h <- (k - 1) %/% 2
+  n <- length(x)
+  vapply(seq_len(n), function(i) mean(x[max(1, i - h):min(n, i + (k - 1 - h))], na.rm = TRUE), numeric(1))
+}
+
+has_blank <- !is.na(BLANK_NAME) && BLANK_NAME %in% long$sample
+if (!is.na(BLANK_NAME) && !has_blank) {
+  warning("No wells named '", BLANK_NAME, "' in the plate map; skipping blank subtraction.")
+}
+
+blank_by_time <- if (has_blank) {
+  long %>% filter(sample == BLANK_NAME) %>%
+    group_by(time_h) %>% summarise(blank = mean(od_raw, na.rm = TRUE), .groups = "drop")
+} else {
+  data.frame(time_h = unique(long$time_h), blank = 0)
+}
+
+processed <- long %>%
+  left_join(blank_by_time, by = "time_h") %>%
+  mutate(od_blanked = od_raw - coalesce(blank, 0)) %>%
+  arrange(well, time_h) %>%
+  group_by(well) %>%
+  mutate(od_smooth = moving_average(od_blanked, SMOOTH_K),
+         od_norm = switch(NORMALIZATION,
+                          none             = od_smooth,
+                          subtract_initial = od_smooth - first(od_smooth),
+                          max              = od_smooth / max(od_smooth, na.rm = TRUE))) %>%
+  ungroup()
+
+curves <- processed %>% filter(!(has_blank & sample == BLANK_NAME))
+
+# Which samples to show, and in what order.
+sample_order <- if (all(is.na(SAMPLES_TO_PLOT))) {
+  unique(plate_map$sample[plate_map$sample %in% curves$sample])
+} else {
+  bad <- setdiff(SAMPLES_TO_PLOT, curves$sample)
+  if (length(bad) > 0) warning("SAMPLES_TO_PLOT names not found: ", paste(bad, collapse = ", "))
+  intersect(SAMPLES_TO_PLOT, curves$sample)
+}
+if (length(sample_order) == 0) stop("No samples left to plot. Check SAMPLES_TO_PLOT and the plate map.")
+curves <- curves %>% filter(sample %in% sample_order) %>%
+  mutate(sample = factor(sample, levels = sample_order))
+
+summary_df <- curves %>%
+  group_by(sample, time_h, time) %>%
+  summarise(mean = mean(od_norm, na.rm = TRUE),
+            sd   = if (n() > 1) sd(od_norm, na.rm = TRUE) else 0,
+            n    = n(), .groups = "drop")
+
+Y_LAB <- switch(NORMALIZATION,
+                none             = paste0(Y_AXIS_LABEL, if (has_blank) " (blank-corrected)"),
+                subtract_initial = paste0("Δ ", Y_AXIS_LABEL, " from start"),
+                max              = paste0(Y_AXIS_LABEL, " (fraction of maximum)"))
+
+write.csv(processed %>% select(well, sample, time_h, od_raw, blank, od_blanked, od_smooth, od_norm),
+          file.path(OUTPUT_DIR, "processed_od_by_well.csv"), row.names = FALSE)
+write.csv(summary_df, file.path(OUTPUT_DIR, "mean_curves_by_sample.csv"), row.names = FALSE)
+```
+
+```{r plot-helpers}
+PALETTE <- c("#257de0", "#f47230", "#00b894", "#f2a600",
+             "#ee7fac", "#008a17", "#6a4ce2", "#ec4647",
+             "#1757ac", "#b5501c", "#007a62", "#a87400",
+             "#b3477a", "#005c0f", "#4a33a8", "#a82f30")
+
+sample_colors <- if (!all(is.na(SAMPLE_COLORS))) {
+  missing_cols <- setdiff(sample_order, names(SAMPLE_COLORS))
+  if (length(missing_cols) > 0) stop("SAMPLE_COLORS has no color for: ", paste(missing_cols, collapse = ", "))
+  SAMPLE_COLORS[sample_order]
+} else {
+  if (length(sample_order) > 8) {
+    message("More than 8 samples: some colors will be hard to tell apart. ",
+            "The per-sample panels (Step 7) are easier to read.")
+  }
+  pal <- if (length(sample_order) > length(PALETTE)) {
+    c(PALETTE, grDevices::hcl.colors(length(sample_order) - length(PALETTE), "Dark 3"))
+  } else PALETTE
+  stats::setNames(pal[seq_along(sample_order)], sample_order)
+}
+
+theme_report <- function() {
+  theme_minimal(base_size = 12) +
+    theme(
+      text             = element_text(colour = "#191919"),
+      axis.text        = element_text(colour = "#666666"),
+      axis.title       = element_text(colour = "#666666"),
+      plot.subtitle    = element_text(colour = "#666666"),
+      plot.title       = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(colour = "#e7e7e7", linewidth = 0.3),
+      axis.line        = element_line(colour = "#c2c2c2", linewidth = 0.4),
+      strip.text       = element_text(face = "bold", colour = "#191919"),
+      legend.key.width = unit(1, "cm")
+    )
+}
+
+save_plot <- function(p, name, w = 9, h = 5.5) {
+  ggsave(file.path(OUTPUT_DIR, paste0(name, ".png")), p, width = w, height = h, dpi = 300, bg = "white")
+  if (SAVE_PDF) ggsave(file.path(OUTPUT_DIR, paste0(name, ".pdf")), p, width = w, height = h)
+  invisible(p)
+}
+
+processing_note <- paste0(
+  if (has_blank) "Blank-subtracted" else "No blank subtraction",
+  if (SMOOTH_K > 1) paste0(" · moving average of ", SMOOTH_K, " readings") else " · no smoothing",
+  " · normalization: ", NORMALIZATION
+)
+```
+
+# Step 6 · Growth curves
+
+Lines are the mean of all replicate wells for each sample; the shaded band is ± 1 standard deviation.
+
+```{r main-plot, fig.width=9, fig.height=5.5}
+p_main <- ggplot(summary_df, aes(x = time, y = mean, colour = sample, fill = sample)) +
+  geom_ribbon(aes(ymin = mean - sd, ymax = mean + sd), alpha = 0.18, colour = NA) +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = sample_colors, name = NULL) +
+  scale_fill_manual(values = sample_colors, name = NULL) +
+  labs(title = PLOT_TITLE, subtitle = processing_note, x = TIME_LAB, y = Y_LAB) +
+  theme_report()
+if (LOG_Y) p_main <- p_main + scale_y_log10()
+p_main
+save_plot(p_main, "01_growth_curves")
+```
+
+# Step 7 · One panel per sample
+
+Thin lines are the individual replicate wells; the thick line is their mean.
+
+```{r facet-plot, fig.width=10, fig.height=max(3.5, 2.6 * ceiling(length(sample_order) / 3))}
+facet_h <- max(3.5, 2.6 * ceiling(length(sample_order) / 3))
+p_facet <- ggplot() +
+  geom_line(data = curves, aes(x = time, y = od_norm, group = well, colour = sample),
+            linewidth = 0.35, alpha = 0.55) +
+  geom_line(data = summary_df, aes(x = time, y = mean, colour = sample), linewidth = 0.9) +
+  facet_wrap(~ sample, ncol = 3) +
+  scale_colour_manual(values = sample_colors, guide = "none") +
+  labs(title = paste0(PLOT_TITLE, " · by sample"), subtitle = processing_note,
+       x = TIME_LAB, y = Y_LAB) +
+  theme_report()
+if (LOG_Y) p_facet <- p_facet + scale_y_log10()
+p_facet
+save_plot(p_facet, "02_growth_curves_by_sample", w = 10, h = facet_h)
+```
+
+# Step 8 · Growth parameters
+
+Calculated for each well from the blank-corrected, smoothed OD (before normalization):
+
+* **Max growth rate (µmax, per hour)**: steepest slope of ln(OD) over `r GROWTH_RATE_WINDOW` consecutive readings.
+* **Doubling time (hours)**: ln(2) / µmax.
+* **Lag time (hours)**: where the tangent at µmax crosses the starting OD.
+* **Max OD** and **area under the curve (AUC)**.
+
+```{r growth-params}
+MIN_OD_FOR_RATE <- 0.005   # readings below this are too close to the blank for ln(OD)
+
+fit_well <- function(t, od, w = GROWTH_RATE_WINDOW) {
+  ok <- is.finite(od) & od > MIN_OD_FOR_RATE
+  y  <- ifelse(ok, log(pmax(od, MIN_OD_FOR_RATE)), NA)
+  best <- list(mu = NA_real_, b = NA_real_, t_mu = NA_real_)
+  if (length(t) >= w) {
+    for (i in seq_len(length(t) - w + 1)) {
+      idx <- i:(i + w - 1)
+      if (!all(ok[idx])) next
+      slope <- stats::cov(t[idx], y[idx]) / stats::var(t[idx])
+      if (is.na(best$mu) || slope > best$mu) {
+        best <- list(mu = slope, b = mean(y[idx]) - slope * mean(t[idx]), t_mu = mean(t[idx]))
+      }
+    }
+  }
+  y0  <- if (any(ok)) mean(head(y[ok], 3)) else NA_real_
+  lag <- if (!is.na(best$mu) && best$mu > 0) max(0, (y0 - best$b) / best$mu) else NA_real_
+  auc <- sum(diff(t) * (head(od, -1) + tail(od, -1)) / 2, na.rm = TRUE)
+  data.frame(mu_max = best$mu,
+             doubling_time_h = if (!is.na(best$mu) && best$mu > 0) log(2) / best$mu else NA_real_,
+             lag_time_h = lag,
+             max_od = max(od, na.rm = TRUE),
+             time_of_max_od_h = t[which.max(od)],
+             auc = auc)
+}
+
+params_well <- curves %>%
+  group_by(sample, well) %>%
+  arrange(time_h, .by_group = TRUE) %>%
+  group_modify(~ fit_well(.x$time_h, .x$od_smooth)) %>%
+  ungroup()
+
+params_sample <- params_well %>%
+  group_by(sample) %>%
+  summarise(across(c(mu_max, doubling_time_h, lag_time_h, max_od, auc),
+                   list(mean = ~ mean(.x, na.rm = TRUE), sd = ~ sd(.x, na.rm = TRUE))),
+            replicates = n(), .groups = "drop")
+
+knitr::kable(
+  params_sample %>% select(sample, replicates, mu_max_mean, mu_max_sd, doubling_time_h_mean,
+                           lag_time_h_mean, max_od_mean, max_od_sd, auc_mean),
+  digits = 3,
+  col.names = c("Sample", "n", "µmax (1/h)", "µmax SD", "Doubling (h)",
+                "Lag (h)", "Max OD", "Max OD SD", "AUC"),
+  caption = "Growth parameters (mean of replicate wells)"
+)
+write.csv(params_well,   file.path(OUTPUT_DIR, "growth_parameters_by_well.csv"), row.names = FALSE)
+write.csv(params_sample, file.path(OUTPUT_DIR, "growth_parameters_by_sample.csv"), row.names = FALSE)
+```
+
+```{r params-plot, fig.width=10, fig.height=4.5}
+param_labels <- c(mu_max = "Max growth rate (1/h)", lag_time_h = "Lag time (h)",
+                  max_od = "Max OD (blank-corrected)")
+param_long <- params_well %>%
+  select(sample, well, all_of(names(param_labels))) %>%
+  pivot_longer(-c(sample, well), names_to = "parameter", values_to = "value") %>%
+  mutate(parameter = factor(param_labels[parameter], levels = param_labels))
+param_mean <- param_long %>%
+  group_by(sample, parameter) %>% summarise(value = mean(value, na.rm = TRUE), .groups = "drop")
+
+p_params <- ggplot(param_long, aes(x = sample, y = value, colour = sample)) +
+  geom_crossbar(data = param_mean, aes(ymin = value, ymax = value), width = 0.5,
+                linewidth = 0.4, colour = "#666666") +
+  geom_point(size = 2.6, alpha = 0.85, position = position_jitter(width = 0.08, height = 0, seed = 1)) +
+  facet_wrap(~ parameter, scales = "free_y") +
+  scale_colour_manual(values = sample_colors, guide = "none") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.08))) +
+  labs(title = "Growth parameters", subtitle = "Dots = replicate wells; bar = mean",
+       x = NULL, y = NULL) +
+  theme_report() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+p_params
+save_plot(p_params, "03_growth_parameters", w = 10, h = 4.5)
+```
+
+# Step 9 · Quality checks
+
+### What each processing step does
+
+```{r qc-steps, fig.width=10, fig.height=4}
+qc_sample <- sample_order[1]
+qc_df <- processed %>%
+  filter(sample == qc_sample) %>%
+  select(well, time_h, od_raw, od_blanked, od_smooth, od_norm) %>%
+  pivot_longer(c(od_raw, od_blanked, od_smooth, od_norm), names_to = "step", values_to = "od") %>%
+  mutate(step = factor(step, levels = c("od_raw", "od_blanked", "od_smooth", "od_norm"),
+                       labels = c("1. Raw", "2. Blank-subtracted", "3. Smoothed", "4. Normalized")),
+         time = time_h / TIME_DIV)
+
+p_qc <- ggplot(qc_df, aes(x = time, y = od, group = well)) +
+  geom_line(colour = sample_colors[[qc_sample]], linewidth = 0.5) +
+  facet_wrap(~ step, nrow = 1, scales = "free_y") +
+  labs(title = paste0("Processing steps · ", qc_sample),
+       subtitle = "Each line is one replicate well", x = TIME_LAB, y = Y_AXIS_LABEL) +
+  theme_report()
+p_qc
+save_plot(p_qc, "04_qc_processing_steps", w = 10, h = 4)
+```
+
+### Raw readings in plate layout
+
+Spot empty, contaminated or overflowing wells here. Grey = blank wells.
+
+```{r qc-plate, fig.width=12, fig.height=7}
+plate_df <- processed %>%
+  filter(grepl("^[A-P][0-9]+$", well)) %>%
+  mutate(row = substr(well, 1, 1),
+         col = factor(as.integer(substring(well, 2))),
+         time = time_h / TIME_DIV,
+         sample_col = ifelse(has_blank & sample == BLANK_NAME, "Blank", as.character(sample)))
+
+if (nrow(plate_df) > 0) {
+  plate_cols <- c(sample_colors, Blank = "#9c9c9c")
+  plate_cols <- plate_cols[!duplicated(names(plate_cols))]
+  extra <- setdiff(unique(plate_df$sample_col), names(plate_cols))   # samples not plotted
+  plate_cols <- c(plate_cols, stats::setNames(rep("#c2c2c2", length(extra)), extra))
+
+  p_plate <- ggplot(plate_df, aes(x = time, y = od_raw, colour = sample_col)) +
+    geom_line(linewidth = 0.5) +
+    facet_grid(row ~ col) +
+    scale_colour_manual(values = plate_cols, name = NULL) +
+    labs(title = "Raw OD by well", x = TIME_LAB, y = paste("Raw", Y_AXIS_LABEL)) +
+    theme_report() +
+    theme(axis.text = element_text(size = 6), panel.spacing = unit(0.15, "lines"),
+          legend.position = "bottom")
+  print(p_plate)
+  save_plot(p_plate, "05_qc_plate_layout", w = 12, h = 7)
+}
+```
+
+# Step 10 · Output files
+
+```{r outputs}
+out_files <- list.files(OUTPUT_DIR)
+cat("Saved", length(out_files), "files to", normalizePath(OUTPUT_DIR), "\n\n")
+cat(paste0("  ", out_files), sep = "\n")
+```
+
+<details><summary>Session info (for reproducibility)</summary>
+
+```{r session-info}
+sessionInfo()
+```
+
+</details>
